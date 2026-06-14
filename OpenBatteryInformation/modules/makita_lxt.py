@@ -6,6 +6,36 @@ import time
 def get_display_name():
     return "Makita LXT"
 
+
+# --- Frame helpers (rosvall/makita-lxt-protocol, basic_info_cmd.md) ----------
+# The 32-byte basic-info frame is nibble-oriented, least-significant-nibble
+# first (nibble 0 = low 4 bits of byte 0). Checksums:
+#   checksum(lo..hi) = min(sum(nibbles), 0xFF) & 0x0F
+#   n41 = cksum(0..15)  -> high nibble of byte 20
+#   n42 = cksum(16..31) -> low  nibble of byte 21
+#   n43 = cksum(32..40) -> high nibble of byte 21   (covers capacity + failure)
+def _nib(frame, i):
+    b = frame[i // 2]
+    return (b & 0x0F) if (i % 2 == 0) else (b >> 4)
+
+
+def _set_nib(frame, i, val):
+    b = frame[i // 2]
+    if i % 2 == 0:
+        frame[i // 2] = (b & 0xF0) | (val & 0x0F)
+    else:
+        frame[i // 2] = (b & 0x0F) | ((val & 0x0F) << 4)
+
+
+def _cksum(frame, lo, hi):
+    return min(sum(_nib(frame, i) for i in range(lo, hi + 1)), 0xFF) & 0x0F
+
+
+def _checksums_valid(frame):
+    return (_nib(frame, 41) == _cksum(frame, 0, 15) and
+            _nib(frame, 42) == _cksum(frame, 16, 31) and
+            _nib(frame, 43) == _cksum(frame, 32, 40))
+
 # Command Definitions
 MODEL_CMD           = [0x01, 0x02, 0x10, 0xCC, 0xDC, 0x0C]
 READ_DATA_REQUEST   = [0x01, 0x04, 0x1D, 0xCC, 0xD7, 0x00, 0x00, 0xFF]
@@ -119,6 +149,35 @@ class ModuleApplication(tk.Frame):
         button6.config(width=20)
         self.buttons.append(button6)
 
+        # --- Edit battery -------------------------------------------------
+        edit_frame = tk.LabelFrame(self, text="Edit battery")
+        edit_frame.pack(pady=5, padx=20, fill='x')
+        self.edit_entries = {}
+
+        def _add_edit_row(row, label, key, editable):
+            tk.Label(edit_frame, text=label).grid(row=row, column=0, sticky='w', padx=8, pady=3)
+            entry = tk.Entry(edit_frame, width=24)
+            entry.grid(row=row, column=1, sticky='w', padx=8, pady=3)
+            entry.config(state=tk.NORMAL if editable else 'readonly')
+            self.edit_entries[key] = (entry, editable)
+
+        _add_edit_row(0, "Model (read-only):", "Model", False)
+        _add_edit_row(1, "Capacity (Ah):", "Capacity", True)
+        _add_edit_row(2, "Cycle count:", "Cycle count", True)
+        _add_edit_row(3, "Manufacturing date (read-only):", "Manufacturing date", False)
+
+        write_button = tk.Button(edit_frame, text="Write changes",
+                                 command=self.on_edit_write_click, state=tk.DISABLED)
+        write_button.grid(row=4, column=0, columnspan=2, pady=8)
+        write_button.config(width=20)
+        self.buttons.append(write_button)
+
+        note = tk.Label(edit_frame, justify='left', fg='#777',
+                        text="Capacity and cycle count are writable. Model and manufacturing date\n"
+                             "are read-only (model is a separate string; the date is encoded in the\n"
+                             "read-only ROM ID). Writing modifies the BMS and can LOCK the pack.")
+        note.grid(row=5, column=0, columnspan=2, sticky='w', padx=8, pady=(0, 6))
+
         tree_frame = tk.Frame(self)
         tree_frame.pack(pady=20, padx=20, fill='both', expand=True)
 
@@ -219,6 +278,11 @@ class ModuleApplication(tk.Frame):
             }
             self.insert_battery_data(data)
             self.battery_present = True
+            # Pre-fill the Edit battery fields with current values
+            self._set_edit_field("Capacity", self.nibble_swap(response[26]) / 10)
+            self._set_edit_field("Cycle count", charge_count)
+            self._set_edit_field("Manufacturing date",
+                                 f'{response[4]:02}/{response[3]:02}/20{response[2]:02}')
         except ConnectionError as e:
             tk.messagebox.showerror("Connection Error", f"Could not communicate with the battery:\n\n{e}")
             return
@@ -236,6 +300,7 @@ class ModuleApplication(tk.Frame):
 
                 data = {"Model": model}
                 self.insert_battery_data(data)
+                self._set_edit_field("Model", model)
                 return
 
             except Exception as e:
@@ -348,28 +413,140 @@ class ModuleApplication(tk.Frame):
         except Exception as e:
             tk.messagebox.showerror("Error", f"Failed to reset errors:\n\n{type(e).__name__}: {e}")
 
+    def _read_frame(self):
+        """Return the 32-byte basic-info frame as a bytearray."""
+        response = self.interface.request(READ_MSG_CMD)
+        return bytearray(response[10:42])
+
+    def _write_frame(self, frame):
+        """Write a 32-byte frame back to the BMS and commit it.
+
+        Sequence: test mode -> charger/basic-info -> program frame -> store.
+        The program payload is [0x33, 0x0F, 0x00] + 32 frame bytes, so the
+        length byte is 0x23 (the original hard-coded CLEAN_FRAME_CMD used 0x22,
+        which truncated the last frame byte).
+        """
+        if len(frame) != 32:
+            raise ValueError("frame must be 32 bytes")
+        write_cmd = [0x01, 0x23, 0x00, 0x33, 0x33, 0x0F, 0x00] + list(frame)
+        self.interface.request(TESTMODE_CMD)
+        self.interface.request(CHARGER_CMD)
+        self.interface.request(write_cmd)
+        self.interface.request(STORE_CMD)
+
     def on_reset_message_click(self):
         if not self.interface:
             tk.messagebox.showerror("Error", "No interface selected. Please select and connect an interface from the sidebar.")
             return
 
         try:
-            # TODO: Replace clean frame with the frame from the battery.
-            # 1. Read frame
-            # 2. set nibble 0
-            # 3. write as usual
-            tk.messagebox.showwarning("Not Implemented", "This feature is currently under development.")
-            return
+            # Implements the documented flow: read the battery's own frame,
+            # clear the failure-code nibble, fix the affected checksum, write
+            # it back. (Replaces the previous hard-coded CLEAN_FRAME_CMD.)
+            if not messagebox.askyesno(
+                    "Confirm write",
+                    "This re-writes the battery's stored frame. An interrupted "
+                    "or incorrect write can LOCK the BMS.\n\nProceed?"):
+                return
 
-            self.interface.request(TESTMODE_CMD)
-            self.interface.request(CHARGER_CMD)
-            self.interface.request(CLEAN_FRAME_CMD)
-            self.interface.request(STORE_CMD)
+            frame = self._read_frame()
+            if not _checksums_valid(frame):
+                messagebox.showerror("Aborted", "Read frame checksums invalid; not writing.")
+                return
+
+            # Failure code = nibble 40 (low nibble of byte 20). It is covered
+            # only by checksum n43 (cksum of nibbles 32..40), so recompute just
+            # n43 -- a minimal-diff write is the lowest-risk path.
+            _set_nib(frame, 40, 0)
+            _set_nib(frame, 43, _cksum(frame, 32, 40))
+            self._write_frame(frame)
+
+            back = self._read_frame()
+            if _nib(back, 40) == 0 and _checksums_valid(back):
+                messagebox.showinfo("Done", "Battery message reset (failure code cleared).\n"
+                                            "Re-seat the battery to exit test mode.")
+            else:
+                messagebox.showwarning("Check", "Write sent but read-back still shows a failure code.")
 
         except ConnectionError as e:
             tk.messagebox.showerror("Connection Error", f"Lost communication while resetting battery message:\n\n{e}")
         except Exception as e:
             tk.messagebox.showerror("Error", f"Failed to reset battery message:\n\n{type(e).__name__}: {e}")
+
+    def _set_edit_field(self, key, value):
+        entry, editable = self.edit_entries[key]
+        entry.config(state=tk.NORMAL)
+        entry.delete(0, tk.END)
+        entry.insert(0, str(value))
+        if not editable:
+            entry.config(state='readonly')
+
+    def on_edit_write_click(self):
+        if not self.interface:
+            tk.messagebox.showerror("Error", "No interface selected. Please select and connect an interface from the sidebar.")
+            return
+
+        if self.command_version == 'F0513':
+            messagebox.showwarning("Unsupported", "Editing is not supported on F0513-based batteries (diagnostics only).")
+            return
+
+        # Parse the editable fields
+        try:
+            cap_ah = float(self.edit_entries["Capacity"][0].get())
+            cycle = int(self.edit_entries["Cycle count"][0].get())
+        except ValueError:
+            messagebox.showerror("Invalid input", "Capacity must be a number (Ah) and cycle count an integer.")
+            return
+        cap_val = round(cap_ah * 10)
+        if not (0 < cap_val < 256):
+            messagebox.showerror("Invalid input", "Capacity out of range (0.1 - 25.5 Ah).")
+            return
+        if not (0 <= cycle <= 0x0FFF):
+            messagebox.showerror("Invalid input", "Cycle count out of range (0 - 4095).")
+            return
+
+        if not messagebox.askyesno(
+                "Confirm write",
+                "This re-writes the battery's stored frame (capacity + cycle count).\n"
+                "An interrupted or incorrect write can LOCK the BMS.\n\nProceed?"):
+            return
+
+        try:
+            frame = self._read_frame()
+            if not _checksums_valid(frame):
+                messagebox.showerror("Aborted", "Read frame checksums invalid; not writing.")
+                return
+
+            # Capacity: byte 16 (nibble-swapped). Covered only by checksum n43.
+            frame[16] = self.nibble_swap(cap_val)
+            _set_nib(frame, 43, _cksum(frame, 32, 40))
+
+            # Cycle count: 12-bit value in nibbles 53 (bits 8-11), 54 (bits 4-7),
+            # 55 (bits 0-3). Nibble 52 (bit-12 flag) is left untouched. Covered
+            # only by checksum n63.
+            _set_nib(frame, 53, (cycle >> 8) & 0x0F)
+            _set_nib(frame, 54, (cycle >> 4) & 0x0F)
+            _set_nib(frame, 55, cycle & 0x0F)
+            _set_nib(frame, 63, _cksum(frame, 48, 61))
+
+            self._write_frame(frame)
+
+            # Verify via read-back
+            back = self._read_frame()
+            back_cycle = ((self.nibble_swap(back[26]) << 8) | self.nibble_swap(back[27])) & 0x0FFF
+            if (_checksums_valid(back) and back[16] == frame[16] and back_cycle == cycle):
+                messagebox.showinfo(
+                    "Done",
+                    f"Wrote capacity={self.nibble_swap(back[16]) / 10}Ah, cycle={back_cycle}.\n"
+                    "Re-seat the battery to exit test mode.")
+            else:
+                messagebox.showwarning("Check", "Write sent but read-back does not match. "
+                                                 "Check the State field for LOCKED.")
+
+        except ConnectionError as e:
+            tk.messagebox.showerror("Connection Error", f"Lost communication while writing battery data:\n\n{e}")
+        except Exception as e:
+            tk.messagebox.showerror("Error", f"Failed to write battery data:\n\n{type(e).__name__}: {e}")
 
     def insert_battery_data(self, data):
         for idx, (parameter, value) in enumerate(data.items()):
