@@ -419,20 +419,26 @@ class ModuleApplication(tk.Frame):
         return bytearray(response[10:42])
 
     def _write_frame(self, frame):
-        """Write a 32-byte frame back to the BMS and commit it.
+        """Write a 32-byte frame to the BMS and commit it.
 
-        Sequence: test mode -> charger/basic-info -> program frame -> store.
-        The program payload is [0x33, 0x0F, 0x00] + 32 frame bytes, so the
-        length byte is 0x23 (the original hard-coded CLEAN_FRAME_CMD used 0x22,
-        which truncated the last frame byte).
+        Uses a single firmware command (0x40) so the Arduino holds ENABLE high
+        across the whole test-mode -> charger -> program -> store sequence.
+        Sending these as separate USB commands lets ENABLE drop between steps,
+        which clears the battery's test/program state so the write never
+        commits. Requires ArduinoOBI firmware >= 0.3.0.
         """
         if len(frame) != 32:
             raise ValueError("frame must be 32 bytes")
-        write_cmd = [0x01, 0x23, 0x00, 0x33, 0x33, 0x0F, 0x00] + list(frame)
-        self.interface.request(TESTMODE_CMD)
-        self.interface.request(CHARGER_CMD)
+        try:
+            major, minor = (int(x) for x in self.interface.get_version().split('.')[:2])
+            if (major, minor) < (0, 3):
+                raise RuntimeError(
+                    "Writing requires ArduinoOBI firmware >= 0.3.0 (combined-write "
+                    "command). Please re-flash the Arduino with the updated firmware.")
+        except (AttributeError, ValueError):
+            pass  # interface without parseable version info; proceed
+        write_cmd = [0x01, len(frame), 0x00, 0x40] + list(frame)
         self.interface.request(write_cmd)
-        self.interface.request(STORE_CMD)
 
     def on_reset_message_click(self):
         if not self.interface:

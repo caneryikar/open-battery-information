@@ -4,9 +4,9 @@
 /** Major version number (X.x.x) */
 #define ARDUINO_OBI_VERSION_MAJOR 0
 /** Minor version number (x.X.x) */
-#define ARDUINO_OBI_VERSION_MINOR 2
+#define ARDUINO_OBI_VERSION_MINOR 3
 /** Patch version number (x.x.X) */
-#define ARDUINO_OBI_VERSION_PATCH 1
+#define ARDUINO_OBI_VERSION_PATCH 0
 
 #ifdef ESP_BUILD
 #define ONEWIRE_PIN ESP_OW_PIN
@@ -160,6 +160,37 @@ void read_usb() {
             case 0xCC:
                 cmd_and_read_cc(data, len, &rsp[2], rsp_len);
                 break;
+            case 0x40: {
+                // Program a `len`-byte frame in ONE transaction so ENABLE stays
+                // HIGH for the whole test-mode -> charger -> program -> store
+                // sequence. Splitting these across separate USB commands lets
+                // ENABLE drop between steps, which clears the test/program
+                // state (the battery only honours the write while ENABLE is
+                // held high), so STORE never commits. Byte-for-byte identical
+                // to the previous 4-command sequence, just uninterrupted.
+                int i;
+                byte scratch[32];
+                byte test_cmd[3]  = {0xD9, 0x96, 0xA5};
+                byte chg_cmd[2]   = {0xF0, 0x00};
+                byte store_cmd[2] = {0x55, 0xA5};
+                // 1) enter test mode: 33 [read 8 rom] D9 96 A5
+                cmd_and_read_33(test_cmd, 3, scratch, 0);
+                // 2) charger / basic-info: CC F0 00, read 32 (arms write state)
+                cmd_and_read_cc(chg_cmd, 2, scratch, 32);
+                // 3) program: 33 [read 8 rom] 33 0F 00 <frame bytes>
+                makita.reset();
+                delayMicroseconds(400);
+                makita.write(0x33, 0);
+                for (i = 0; i < 8; i++) { delayMicroseconds(90); makita.read(); }
+                delayMicroseconds(90); makita.write(0x33, 0);
+                delayMicroseconds(90); makita.write(0x0F, 0);
+                delayMicroseconds(90); makita.write(0x00, 0);
+                for (i = 0; i < len; i++) { delayMicroseconds(90); makita.write(data[i], 0); }
+                // 4) store / commit: 33 [read 8 rom] 55 A5
+                cmd_and_read_33(store_cmd, 2, scratch, 0);
+                rsp_len = 0;
+                break;
+            }
             default:
                 rsp_len = 0;
                 break;
