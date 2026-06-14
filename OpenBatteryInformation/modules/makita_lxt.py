@@ -6,6 +6,36 @@ import time
 def get_display_name():
     return "Makita LXT"
 
+
+# --- Frame helpers (rosvall/makita-lxt-protocol, basic_info_cmd.md) ----------
+# The 32-byte basic-info frame is nibble-oriented, least-significant-nibble
+# first (nibble 0 = low 4 bits of byte 0). Checksums:
+#   checksum(lo..hi) = min(sum(nibbles), 0xFF) & 0x0F
+#   n41 = cksum(0..15)  -> high nibble of byte 20
+#   n42 = cksum(16..31) -> low  nibble of byte 21
+#   n43 = cksum(32..40) -> high nibble of byte 21   (covers capacity + failure)
+def _nib(frame, i):
+    b = frame[i // 2]
+    return (b & 0x0F) if (i % 2 == 0) else (b >> 4)
+
+
+def _set_nib(frame, i, val):
+    b = frame[i // 2]
+    if i % 2 == 0:
+        frame[i // 2] = (b & 0xF0) | (val & 0x0F)
+    else:
+        frame[i // 2] = (b & 0x0F) | ((val & 0x0F) << 4)
+
+
+def _cksum(frame, lo, hi):
+    return min(sum(_nib(frame, i) for i in range(lo, hi + 1)), 0xFF) & 0x0F
+
+
+def _checksums_valid(frame):
+    return (_nib(frame, 41) == _cksum(frame, 0, 15) and
+            _nib(frame, 42) == _cksum(frame, 16, 31) and
+            _nib(frame, 43) == _cksum(frame, 32, 40))
+
 # Command Definitions
 MODEL_CMD           = [0x01, 0x02, 0x10, 0xCC, 0xDC, 0x0C]
 READ_DATA_REQUEST   = [0x01, 0x04, 0x1D, 0xCC, 0xD7, 0x00, 0x00, 0xFF]
@@ -348,23 +378,60 @@ class ModuleApplication(tk.Frame):
         except Exception as e:
             tk.messagebox.showerror("Error", f"Failed to reset errors:\n\n{type(e).__name__}: {e}")
 
+    def _read_frame(self):
+        """Return the 32-byte basic-info frame as a bytearray."""
+        response = self.interface.request(READ_MSG_CMD)
+        return bytearray(response[10:42])
+
+    def _write_frame(self, frame):
+        """Write a 32-byte frame back to the BMS and commit it.
+
+        Sequence: test mode -> charger/basic-info -> program frame -> store.
+        The program payload is [0x33, 0x0F, 0x00] + 32 frame bytes, so the
+        length byte is 0x23 (the original hard-coded CLEAN_FRAME_CMD used 0x22,
+        which truncated the last frame byte).
+        """
+        if len(frame) != 32:
+            raise ValueError("frame must be 32 bytes")
+        write_cmd = [0x01, 0x23, 0x00, 0x33, 0x33, 0x0F, 0x00] + list(frame)
+        self.interface.request(TESTMODE_CMD)
+        self.interface.request(CHARGER_CMD)
+        self.interface.request(write_cmd)
+        self.interface.request(STORE_CMD)
+
     def on_reset_message_click(self):
         if not self.interface:
             tk.messagebox.showerror("Error", "No interface selected. Please select and connect an interface from the sidebar.")
             return
 
         try:
-            # TODO: Replace clean frame with the frame from the battery.
-            # 1. Read frame
-            # 2. set nibble 0
-            # 3. write as usual
-            tk.messagebox.showwarning("Not Implemented", "This feature is currently under development.")
-            return
+            # Implements the documented flow: read the battery's own frame,
+            # clear the failure-code nibble, fix the affected checksum, write
+            # it back. (Replaces the previous hard-coded CLEAN_FRAME_CMD.)
+            if not messagebox.askyesno(
+                    "Confirm write",
+                    "This re-writes the battery's stored frame. An interrupted "
+                    "or incorrect write can LOCK the BMS.\n\nProceed?"):
+                return
 
-            self.interface.request(TESTMODE_CMD)
-            self.interface.request(CHARGER_CMD)
-            self.interface.request(CLEAN_FRAME_CMD)
-            self.interface.request(STORE_CMD)
+            frame = self._read_frame()
+            if not _checksums_valid(frame):
+                messagebox.showerror("Aborted", "Read frame checksums invalid; not writing.")
+                return
+
+            # Failure code = nibble 40 (low nibble of byte 20). It is covered
+            # only by checksum n43 (cksum of nibbles 32..40), so recompute just
+            # n43 -- a minimal-diff write is the lowest-risk path.
+            _set_nib(frame, 40, 0)
+            _set_nib(frame, 43, _cksum(frame, 32, 40))
+            self._write_frame(frame)
+
+            back = self._read_frame()
+            if _nib(back, 40) == 0 and _checksums_valid(back):
+                messagebox.showinfo("Done", "Battery message reset (failure code cleared).\n"
+                                            "Re-seat the battery to exit test mode.")
+            else:
+                messagebox.showwarning("Check", "Write sent but read-back still shows a failure code.")
 
         except ConnectionError as e:
             tk.messagebox.showerror("Connection Error", f"Lost communication while resetting battery message:\n\n{e}")
